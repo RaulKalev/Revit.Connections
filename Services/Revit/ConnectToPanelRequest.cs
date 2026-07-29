@@ -78,7 +78,7 @@ namespace Connections.Services.Revit
                 {
                     refs = uidoc.Selection.PickObjects(
                         ObjectType.Element,
-                        new ElectricalElementSelectionFilter(),
+                        new ElectricalElementSelectionFilter(requireUnusedConnector: true),
                         "Select elements to connect to panel. Press Escape when done.");
                 }
                 catch (Autodesk.Revit.Exceptions.OperationCanceledException)
@@ -114,46 +114,33 @@ namespace Connections.Services.Revit
                             {
                                 tx.Start();
 
-                                var systemType = GetElectricalSystemType(element);
-                                if (systemType == null)
+                                if (!TryCreateCircuit(
+                                    doc,
+                                    element,
+                                    panel,
+                                    out var elecSystem,
+                                    out var creationError))
                                 {
-                                    sb.AppendLine($"  {element.Name} (Id:{element.Id}) - No electrical connector found.");
+                                    sb.AppendLine($"  {element.Name} (Id:{element.Id}) - {creationError}");
                                     failCount++;
                                     tx.RollBack();
                                     continue;
                                 }
 
-                                // Create electrical circuit using the element's own connector type
-                                var elecSystem = ElectricalSystem.Create(doc,
-                                    new List<ElementId> { element.Id },
-                                    systemType.Value);
-
-                                if (elecSystem != null)
+                                // Write circuit parameter if specified
+                                if (!string.IsNullOrWhiteSpace(_circuitParamName))
                                 {
-                                    // Select the panel as the base equipment
-                                    elecSystem.SelectPanel(panel);
-
-                                    // Write circuit parameter if specified
-                                    if (!string.IsNullOrWhiteSpace(_circuitParamName))
-                                    {
-                                        WriteCircuitParameter(elecSystem, _circuitParamName, _circuitParamValue ?? string.Empty);
-                                    }
-
-                                    successCount++;
-                                    tx.Commit();
-
-                                    // Check cable length against this circuit's actual routed length
-                                    if (_maxCableLengthMeters > 0)
-                                    {
-                                        CheckAndHighlightCableLength(doc, uidoc.ActiveView, elecSystem,
-                                            new List<Element> { element }, _maxCableLengthMeters, sb);
-                                    }
+                                    WriteCircuitParameter(elecSystem, _circuitParamName, _circuitParamValue ?? string.Empty);
                                 }
-                                else
+
+                                successCount++;
+                                tx.Commit();
+
+                                // Check cable length against this circuit's actual routed length
+                                if (_maxCableLengthMeters > 0)
                                 {
-                                    sb.AppendLine($"  {element.Name} (Id:{element.Id}) - Failed to create circuit.");
-                                    failCount++;
-                                    tx.RollBack();
+                                    CheckAndHighlightCableLength(doc, uidoc.ActiveView, elecSystem,
+                                        new List<Element> { element }, _maxCableLengthMeters, sb);
                                 }
                             }
                         }
@@ -173,45 +160,32 @@ namespace Connections.Services.Revit
                         {
                             tx.Start();
 
-                            // Detect system type from first element's connector
-                            var systemType = GetElectricalSystemType(elements[0]);
-                            if (systemType == null)
+                            if (!TryCreateCombinedCircuit(
+                                doc,
+                                elements,
+                                panel,
+                                out var elecSystem,
+                                out var creationError))
                             {
-                                sb.AppendLine("No electrical connector found on selected elements.");
+                                sb.AppendLine(creationError);
                                 failCount = elements.Count;
                                 tx.RollBack();
                                 _onComplete?.Invoke(sb.ToString().TrimEnd());
                                 return;
                             }
 
-                            var elementIds = elements.Select(e => e.Id).ToList();
-                            var elecSystem = ElectricalSystem.Create(doc,
-                                elementIds,
-                                systemType.Value);
-
-                            if (elecSystem != null)
+                            if (!string.IsNullOrWhiteSpace(_circuitParamName))
                             {
-                                elecSystem.SelectPanel(panel);
-
-                                if (!string.IsNullOrWhiteSpace(_circuitParamName))
-                                {
-                                    WriteCircuitParameter(elecSystem, _circuitParamName, _circuitParamValue ?? string.Empty);
-                                }
-
-                                successCount = elements.Count;
-                                tx.Commit();
-
-                                if (_maxCableLengthMeters > 0)
-                                {
-                                    CheckAndHighlightCableLength(doc, uidoc.ActiveView, elecSystem,
-                                        elements, _maxCableLengthMeters, sb);
-                                }
+                                WriteCircuitParameter(elecSystem, _circuitParamName, _circuitParamValue ?? string.Empty);
                             }
-                            else
+
+                            successCount = elements.Count;
+                            tx.Commit();
+
+                            if (_maxCableLengthMeters > 0)
                             {
-                                sb.AppendLine("Failed to create combined circuit.");
-                                failCount = elements.Count;
-                                tx.RollBack();
+                                CheckAndHighlightCableLength(doc, uidoc.ActiveView, elecSystem,
+                                    elements, _maxCableLengthMeters, sb);
                             }
                         }
                     }
@@ -286,21 +260,195 @@ namespace Connections.Services.Revit
             }
         }
 
-        private static ElectricalSystemType? GetElectricalSystemType(Element element)
+        private static bool TryCreateCircuit(
+            Document doc,
+            Element element,
+            FamilyInstance panel,
+            out ElectricalSystem electricalSystem,
+            out string error)
         {
-            if (element is FamilyInstance fi)
+            electricalSystem = null;
+            error = null;
+
+            var candidates = GetUnusedElectricalConnectors(element);
+            if (candidates.Count == 0)
             {
-                var mep = fi.MEPModel;
-                if (mep?.ConnectorManager?.Connectors != null)
+                error = "No unused electrical connector found.";
+                return false;
+            }
+
+            var attemptErrors = new List<string>();
+            foreach (var candidate in candidates)
+            {
+                using (var subTransaction = new SubTransaction(doc))
                 {
-                    foreach (Connector c in mep.ConnectorManager.Connectors)
+                    subTransaction.Start();
+                    try
                     {
-                        if (c.Domain == Domain.DomainElectrical)
-                            return c.ElectricalSystemType;
+                        var connector = GetConnector(element, candidate.ConnectorId);
+                        var circuit = ElectricalSystem.Create(
+                            connector,
+                            candidate.SystemType);
+
+                        if (circuit == null)
+                            throw new InvalidOperationException("Revit returned no circuit.");
+
+                        circuit.SelectPanel(panel);
+                        subTransaction.Commit();
+                        electricalSystem = circuit;
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        attemptErrors.Add($"{candidate.SystemType}: {ex.Message}");
+                        if (subTransaction.GetStatus() == TransactionStatus.Started)
+                            subTransaction.RollBack();
                     }
                 }
             }
-            return null;
+
+            error = "Could not create a circuit from any unused connector. " +
+                    string.Join(" | ", attemptErrors);
+            return false;
+        }
+
+        private static bool TryCreateCombinedCircuit(
+            Document doc,
+            List<Element> elements,
+            FamilyInstance panel,
+            out ElectricalSystem electricalSystem,
+            out string error)
+        {
+            electricalSystem = null;
+            error = null;
+
+            if (elements == null || elements.Count == 0)
+            {
+                error = "No elements selected.";
+                return false;
+            }
+
+            var seedCandidates = GetUnusedElectricalConnectors(elements[0]);
+            if (seedCandidates.Count == 0)
+            {
+                error = $"{elements[0].Name} (Id:{elements[0].Id}) has no unused electrical connector.";
+                return false;
+            }
+
+            var attemptErrors = new List<string>();
+            foreach (var seed in seedCandidates)
+            {
+                var incompatible = elements
+                    .Skip(1)
+                    .FirstOrDefault(element =>
+                        !GetUnusedElectricalConnectors(element)
+                            .Any(candidate => candidate.SystemType == seed.SystemType));
+
+                if (incompatible != null)
+                {
+                    attemptErrors.Add(
+                        $"{seed.SystemType}: {incompatible.Name} (Id:{incompatible.Id}) " +
+                        "has no unused connector of that system type.");
+                    continue;
+                }
+
+                using (var subTransaction = new SubTransaction(doc))
+                {
+                    subTransaction.Start();
+                    try
+                    {
+                        var connector = GetConnector(elements[0], seed.ConnectorId);
+                        var circuit = ElectricalSystem.Create(connector, seed.SystemType);
+                        if (circuit == null)
+                            throw new InvalidOperationException("Revit returned no circuit.");
+
+                        if (elements.Count > 1)
+                        {
+                            var additionalElements = new ElementSet();
+                            foreach (var element in elements.Skip(1))
+                                additionalElements.Insert(element);
+
+                            if (!circuit.AddToCircuit(additionalElements))
+                                throw new InvalidOperationException(
+                                    "Revit could not add all selected elements to the circuit.");
+                        }
+
+                        circuit.SelectPanel(panel);
+                        subTransaction.Commit();
+                        electricalSystem = circuit;
+                        return true;
+                    }
+                    catch (Exception ex)
+                    {
+                        attemptErrors.Add($"{seed.SystemType}: {ex.Message}");
+                        if (subTransaction.GetStatus() == TransactionStatus.Started)
+                            subTransaction.RollBack();
+                    }
+                }
+            }
+
+            error = "Could not create a combined circuit from the selected elements. " +
+                    string.Join(" | ", attemptErrors);
+            return false;
+        }
+
+        private static List<ElectricalConnectorCandidate> GetUnusedElectricalConnectors(Element element)
+        {
+            var result = new List<ElectricalConnectorCandidate>();
+            if (!(element is FamilyInstance familyInstance))
+                return result;
+
+            var unusedConnectors = familyInstance.MEPModel?.ConnectorManager?.UnusedConnectors;
+            if (unusedConnectors == null)
+                return result;
+
+            foreach (Connector connector in unusedConnectors)
+            {
+                if (connector.Domain != Domain.DomainElectrical)
+                    continue;
+
+                try
+                {
+                    var systemType = connector.ElectricalSystemType;
+                    if (systemType == ElectricalSystemType.UndefinedSystemType)
+                        continue;
+
+                    result.Add(new ElectricalConnectorCandidate(connector.Id, systemType));
+                }
+                catch (Autodesk.Revit.Exceptions.InvalidOperationException)
+                {
+                    // Connector cannot participate in an electrical system.
+                }
+            }
+
+            return result
+                .OrderBy(candidate => candidate.ConnectorId)
+                .ToList();
+        }
+
+        private static Connector GetConnector(Element element, int connectorId)
+        {
+            var familyInstance = element as FamilyInstance;
+            var connector = familyInstance?.MEPModel?.ConnectorManager?.Lookup(connectorId);
+            if (connector == null)
+                throw new InvalidOperationException(
+                    $"Electrical connector {connectorId} is no longer available.");
+
+            return connector;
+        }
+
+        private sealed class ElectricalConnectorCandidate
+        {
+            public int ConnectorId { get; }
+            public ElectricalSystemType SystemType { get; }
+
+            public ElectricalConnectorCandidate(
+                int connectorId,
+                ElectricalSystemType systemType)
+            {
+                ConnectorId = connectorId;
+                SystemType = systemType;
+            }
         }
 
         private static void WriteCircuitParameter(ElectricalSystem circuit, string paramName, string value)
@@ -329,15 +477,26 @@ namespace Connections.Services.Revit
 
     internal class ElectricalElementSelectionFilter : ISelectionFilter
     {
+        private readonly bool _requireUnusedConnector;
+
+        public ElectricalElementSelectionFilter(bool requireUnusedConnector = false)
+        {
+            _requireUnusedConnector = requireUnusedConnector;
+        }
+
         public bool AllowElement(Element elem)
         {
             // Allow family instances with electrical connectors
             if (elem is FamilyInstance fi)
             {
                 var mep = fi.MEPModel;
-                if (mep?.ConnectorManager?.Connectors != null && mep.ConnectorManager.Connectors.Size > 0)
+                var connectors = _requireUnusedConnector
+                    ? mep?.ConnectorManager?.UnusedConnectors
+                    : mep?.ConnectorManager?.Connectors;
+
+                if (connectors != null && connectors.Size > 0)
                 {
-                    foreach (Connector c in mep.ConnectorManager.Connectors)
+                    foreach (Connector c in connectors)
                     {
                         if (c.Domain == Domain.DomainElectrical)
                             return true;
